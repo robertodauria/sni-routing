@@ -1,0 +1,31 @@
+services:
+  router:
+    build:
+      context: .
+      dockerfile: Dockerfile.router
+    ports:
+      - "443:443"
+    volumes:
+      - sni-sockets:/run/sni
+    command:
+      - "-listen=:443"
+      - "-default=/run/sni/backend.sock"
+      - "-routes=test.local=/run/sni/backend.sock"
+    depends_on:
+      - backend
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    volumes:
+      - sni-sockets:/run/sni
+      - ./certs:/certs:ro
+    command:
+      - "-socket=/run/sni/backend.sock"
+      - "-cert=/certs/server.crt"
+      - "-key=/certs/server.key"
+      - "-name=test-backend"
+
+volumes:
+  sni-sockets:

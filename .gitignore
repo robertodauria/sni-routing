@@ -1,0 +1,6 @@
+# Generated certificates (for testing)
+certs/
+
+# Binaries
+sni-router
+sni-backend
