@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/roberto/sni-routing/internal/fdpass"
@@ -19,7 +20,12 @@ var (
 	certFile   = flag.String("cert", "/certs/server.crt", "TLS certificate file")
 	keyFile    = flag.String("key", "/certs/server.key", "TLS private key file")
 	name       = flag.String("name", "backend", "Service name for responses")
+	routerUID  = flag.Int("router-uid", os.Getuid(), "User ID the router runs as; handoffs from any other user are refused")
+	socketMode = flag.Uint("socket-mode", 0660, "Permission bits of the Unix socket")
 )
+
+// handoffTimeout bounds how long a connected router may take to send the fd.
+const handoffTimeout = 5 * time.Second
 
 // TCPInfo mirrors the Linux tcp_info struct for the fields we care about.
 type TCPInfo struct {
@@ -105,16 +111,30 @@ func getTCPInfo(conn net.Conn) (*TCPInfo, error) {
 }
 
 func handleConnection(unixConn *net.UnixConn, tlsConfig *tls.Config, serviceName string) {
-	defer unixConn.Close()
-
 	// Receive the TCP connection fd from the router
-	conn, err := fdpass.ReceiveFD(unixConn)
+	conn, err := receive(unixConn)
 	if err != nil {
 		log.Printf("Failed to receive fd: %v", err)
 		return
 	}
 	defer conn.Close()
 
+	serve(conn, tlsConfig, serviceName)
+}
+
+// receive takes one TCP connection from the router, after checking that the
+// process on the other end of the Unix socket really is the router.
+func receive(unixConn *net.UnixConn) (*net.TCPConn, error) {
+	defer unixConn.Close()
+
+	if err := fdpass.CheckPeerUID(unixConn, uint32(*routerUID)); err != nil {
+		return nil, err
+	}
+	unixConn.SetDeadline(time.Now().Add(handoffTimeout))
+	return fdpass.ReceiveFD(unixConn)
+}
+
+func serve(conn *net.TCPConn, tlsConfig *tls.Config, serviceName string) {
 	remoteAddr := conn.RemoteAddr().String()
 	log.Printf("[%s] Received connection from router", remoteAddr)
 
@@ -196,20 +216,16 @@ func main() {
 	os.Remove(*socketPath)
 
 	// Create the Unix socket listener
-	unixAddr, err := net.ResolveUnixAddr("unix", *socketPath)
-	if err != nil {
-		log.Fatalf("Invalid socket path: %v", err)
-	}
-
-	listener, err := net.ListenUnix("unix", unixAddr)
+	listener, err := fdpass.Listen(*socketPath)
 	if err != nil {
 		log.Fatalf("Failed to listen on Unix socket: %v", err)
 	}
 	defer listener.Close()
 
-	// Make the socket accessible
-	if err := os.Chmod(*socketPath, 0777); err != nil {
-		log.Printf("Warning: failed to chmod socket: %v", err)
+	// Only the socket's owner and group may connect. The peer-credential
+	// check in receive is the second line of defence.
+	if err := os.Chmod(*socketPath, os.FileMode(*socketMode)); err != nil {
+		log.Fatalf("Failed to chmod socket: %v", err)
 	}
 
 	log.Printf("Backend '%s' listening on %s", *name, *socketPath)

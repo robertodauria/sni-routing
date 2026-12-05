@@ -4,8 +4,12 @@ package sniparser
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"strings"
 	"syscall"
+	"time"
 )
 
 var (
@@ -13,138 +17,227 @@ var (
 	ErrNotClientHello   = errors.New("not a ClientHello message")
 	ErrNoSNI            = errors.New("no SNI extension found")
 	ErrInvalidExtension = errors.New("invalid SNI extension format")
+	ErrMalformed        = errors.New("malformed ClientHello")
+	ErrTooLarge         = errors.New("ClientHello too large")
 )
 
 const (
-	recordTypeHandshake    = 22
+	recordTypeHandshake      = 22
 	handshakeTypeClientHello = 1
-	extensionTypeSNI       = 0
-	sniTypeHostname        = 0
+	extensionTypeSNI         = 0
+	sniTypeHostname          = 0
+
+	recordHeaderLen    = 5
+	handshakeHeaderLen = 4
+
+	// maxRecordLen is the largest TLS record payload we accept (2^14 plus the
+	// expansion allowance of RFC 8446 section 5.2).
+	maxRecordLen = 16384 + 256
+
+	// MaxClientHelloLen caps the bytes we are willing to wait for. The
+	// ClientHello stays in the kernel receive queue while we peek, so the cap
+	// must stay well below the initial receive buffer. Real ClientHellos are
+	// under 4 KiB, including post-quantum key shares.
+	MaxClientHelloLen = 16384
+
+	initialPeekLen = 4096
 )
 
-// PeekSNI reads the SNI hostname from a TCP connection without consuming
-// the bytes from the connection's read buffer using MSG_PEEK.
-func PeekSNI(conn *net.TCPConn) (string, error) {
+// incompleteError reports that more bytes are needed before the ClientHello
+// can be parsed. need is the smallest stream length that could be enough.
+type incompleteError struct {
+	need int
+}
+
+func (e *incompleteError) Error() string {
+	return fmt.Sprintf("incomplete ClientHello: need at least %d bytes", e.need)
+}
+
+// PeekSNI waits until the whole ClientHello is available on conn and returns
+// its SNI hostname, lowercased. It uses MSG_PEEK, so no bytes are consumed and
+// the connection can be handed to another process untouched.
+//
+// PeekSNI gives up after timeout. A ClientHello without a server name returns
+// ErrNoSNI.
+func PeekSNI(conn *net.TCPConn, timeout time.Duration) (string, error) {
 	rawConn, err := conn.SyscallConn()
 	if err != nil {
 		return "", err
 	}
 
-	buf := make([]byte, 1500)
-	var n int
-	var readErr error
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return "", err
+	}
+	// Deadlines live in this process, not in the socket, but clear ours
+	// anyway so the conn is left as we found it.
+	defer conn.SetReadDeadline(time.Time{})
+
+	buf := make([]byte, initialPeekLen)
+	var hello []byte
+	var peekErr error
 
 	err = rawConn.Read(func(fd uintptr) bool {
-		n, _, readErr = syscall.Recvfrom(int(fd), buf, syscall.MSG_PEEK)
-		// Return false if we got EAGAIN/EWOULDBLOCK to tell Go to wait and retry
-		if readErr == syscall.EAGAIN || readErr == syscall.EWOULDBLOCK {
+		for {
+			n, _, rerr := syscall.Recvfrom(int(fd), buf, syscall.MSG_PEEK)
+			if rerr == syscall.EINTR {
+				continue
+			}
+			if rerr == syscall.EAGAIN || rerr == syscall.EWOULDBLOCK {
+				return false
+			}
+			if rerr != nil {
+				peekErr = rerr
+				return true
+			}
+			if n == 0 {
+				peekErr = io.ErrUnexpectedEOF
+				return true
+			}
+
+			var inc *incompleteError
+			hello, peekErr = reassemble(buf[:n])
+			if !errors.As(peekErr, &inc) {
+				return true
+			}
+			peekErr = nil
+			if inc.need > MaxClientHelloLen+recordHeaderLen {
+				peekErr = ErrTooLarge
+				return true
+			}
+			if inc.need > len(buf) {
+				// MSG_PEEK always returns the queue from its start, so
+				// peek again with a buffer that fits what we need.
+				buf = make([]byte, inc.need)
+				continue
+			}
+			// The rest has not arrived yet. Returning false parks the
+			// goroutine until the socket is readable again or the
+			// deadline expires.
 			return false
 		}
-		return true
 	})
 	if err != nil {
 		return "", err
 	}
-	if readErr != nil {
-		return "", readErr
+	if peekErr != nil {
+		return "", peekErr
 	}
 
-	return ParseClientHelloSNI(buf[:n])
+	return parseClientHello(hello)
 }
 
-// ParseClientHelloSNI parses a TLS ClientHello message and extracts the SNI hostname.
+// ParseClientHelloSNI extracts the SNI hostname from data, which must hold the
+// complete ClientHello as sent on the wire (one or more TLS records).
 func ParseClientHelloSNI(data []byte) (string, error) {
-	// Need at least TLS record header (5 bytes) + handshake header (4 bytes)
-	if len(data) < 9 {
-		return "", ErrNotTLS
+	hello, err := reassemble(data)
+	if err != nil {
+		return "", err
 	}
+	return parseClientHello(hello)
+}
 
-	// TLS Record Layer
-	// byte 0: content type (22 = handshake)
-	// bytes 1-2: version
-	// bytes 3-4: length
-	if data[0] != recordTypeHandshake {
-		return "", ErrNotTLS
+// reassemble walks the TLS records in data and returns the ClientHello
+// handshake message they carry, without its handshake header. A ClientHello
+// may be split across several records. If data ends before the message does,
+// reassemble returns an *incompleteError.
+func reassemble(data []byte) ([]byte, error) {
+	var msg []byte
+	off := 0
+	for {
+		if len(data) < off+recordHeaderLen {
+			return nil, &incompleteError{need: off + recordHeaderLen}
+		}
+		// Record header: type (1), version (2), length (2).
+		if data[off] != recordTypeHandshake || data[off+1] != 3 {
+			return nil, ErrNotTLS
+		}
+		recLen := int(binary.BigEndian.Uint16(data[off+3:]))
+		if recLen == 0 || recLen > maxRecordLen {
+			return nil, ErrMalformed
+		}
+		end := off + recordHeaderLen + recLen
+		if len(data) < end {
+			// Check the message type as soon as its first byte is here, so
+			// that we do not wait for the rest of something we will reject.
+			if len(msg) == 0 && len(data) > off+recordHeaderLen &&
+				data[off+recordHeaderLen] != handshakeTypeClientHello {
+				return nil, ErrNotClientHello
+			}
+			return nil, &incompleteError{need: end}
+		}
+		msg = append(msg, data[off+recordHeaderLen:end]...)
+		off = end
+
+		if msg[0] != handshakeTypeClientHello {
+			return nil, ErrNotClientHello
+		}
+		if len(msg) < handshakeHeaderLen {
+			continue
+		}
+		// Handshake header: type (1), length (3).
+		bodyLen := int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3])
+		if bodyLen > MaxClientHelloLen {
+			return nil, ErrTooLarge
+		}
+		if len(msg) >= handshakeHeaderLen+bodyLen {
+			return msg[handshakeHeaderLen : handshakeHeaderLen+bodyLen], nil
+		}
 	}
+}
 
-	recordLen := int(binary.BigEndian.Uint16(data[3:5]))
-	if len(data) < 5+recordLen {
-		// We might have a partial read, try to parse what we have
-		recordLen = len(data) - 5
-	}
-
-	handshake := data[5:]
-	if len(handshake) < 4 {
-		return "", ErrNotClientHello
-	}
-
-	// Handshake header
-	// byte 0: handshake type (1 = ClientHello)
-	// bytes 1-3: length (24-bit)
-	if handshake[0] != handshakeTypeClientHello {
-		return "", ErrNotClientHello
-	}
-
-	// ClientHello structure:
+// parseClientHello extracts the SNI hostname from a complete ClientHello body.
+func parseClientHello(hello []byte) (string, error) {
+	// ClientHello body:
 	// bytes 0-1: client version
 	// bytes 2-33: random (32 bytes)
-	// byte 34: session ID length
 	// followed by: session ID, cipher suites, compression methods, extensions
-
-	if len(handshake) < 38 {
-		return "", ErrNoSNI
-	}
-
-	pos := 4 // Skip handshake type and length
-
-	// Skip client version (2 bytes) and random (32 bytes)
-	pos += 34
+	pos := 34
 
 	// Session ID
-	if pos >= len(handshake) {
-		return "", ErrNoSNI
+	if pos+1 > len(hello) {
+		return "", ErrMalformed
 	}
-	sessionIDLen := int(handshake[pos])
-	pos += 1 + sessionIDLen
+	pos += 1 + int(hello[pos])
 
 	// Cipher suites
-	if pos+2 > len(handshake) {
-		return "", ErrNoSNI
+	if pos+2 > len(hello) {
+		return "", ErrMalformed
 	}
-	cipherSuitesLen := int(binary.BigEndian.Uint16(handshake[pos:]))
-	pos += 2 + cipherSuitesLen
+	pos += 2 + int(binary.BigEndian.Uint16(hello[pos:]))
 
 	// Compression methods
-	if pos >= len(handshake) {
-		return "", ErrNoSNI
+	if pos+1 > len(hello) {
+		return "", ErrMalformed
 	}
-	compressionLen := int(handshake[pos])
-	pos += 1 + compressionLen
+	pos += 1 + int(hello[pos])
 
-	// Extensions
-	if pos+2 > len(handshake) {
+	// Extensions are optional in TLS 1.2 and earlier.
+	if pos == len(hello) {
 		return "", ErrNoSNI
 	}
-	extensionsLen := int(binary.BigEndian.Uint16(handshake[pos:]))
+	if pos+2 > len(hello) {
+		return "", ErrMalformed
+	}
+	extensionsLen := int(binary.BigEndian.Uint16(hello[pos:]))
 	pos += 2
 
 	endPos := pos + extensionsLen
-	if endPos > len(handshake) {
-		endPos = len(handshake)
+	if endPos > len(hello) {
+		return "", ErrMalformed
 	}
 
 	// Parse extensions looking for SNI
 	for pos+4 <= endPos {
-		extType := binary.BigEndian.Uint16(handshake[pos:])
-		extLen := int(binary.BigEndian.Uint16(handshake[pos+2:]))
+		extType := binary.BigEndian.Uint16(hello[pos:])
+		extLen := int(binary.BigEndian.Uint16(hello[pos+2:]))
 		pos += 4
 
 		if pos+extLen > endPos {
-			break
+			return "", ErrMalformed
 		}
 
 		if extType == extensionTypeSNI {
-			return parseSNIExtension(handshake[pos : pos+extLen])
+			return parseSNIExtension(hello[pos : pos+extLen])
 		}
 
 		pos += extLen
@@ -181,7 +274,8 @@ func parseSNIExtension(data []byte) (string, error) {
 		}
 
 		if nameType == sniTypeHostname {
-			return string(data[pos : pos+nameLen]), nil
+			// Hostnames are case-insensitive (RFC 6066 section 3).
+			return strings.ToLower(string(data[pos : pos+nameLen])), nil
 		}
 
 		pos += nameLen

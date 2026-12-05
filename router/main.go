@@ -2,20 +2,24 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"log"
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/roberto/sni-routing/internal/fdpass"
 	"github.com/roberto/sni-routing/internal/sniparser"
 )
 
 var (
-	listen       = flag.String("listen", ":443", "Address to listen on")
-	routesFlag   = flag.String("routes", "", "Comma-separated sni=socket mappings (e.g., app1.example.com=/run/sni/app1.sock)")
-	defaultRoute = flag.String("default", "", "Default backend socket for unmatched SNI")
+	listen         = flag.String("listen", ":443", "Address to listen on")
+	routesFlag     = flag.String("routes", "", "Comma-separated sni=socket mappings (e.g., app1.example.com=/run/sni/app1.sock)")
+	defaultRoute   = flag.String("default", "", "Default backend socket for unmatched or missing SNI")
+	helloTimeout   = flag.Duration("hello-timeout", 10*time.Second, "How long to wait for a complete TLS ClientHello")
+	handoffTimeout = flag.Duration("handoff-timeout", 5*time.Second, "How long to wait for a backend to take a connection")
 )
 
 type Router struct {
@@ -35,7 +39,7 @@ func (r *Router) GetBackend(sni string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	if sock, ok := r.routes[sni]; ok {
+	if sock, ok := r.routes[strings.ToLower(sni)]; ok {
 		return sock
 	}
 	return r.defaultRoute
@@ -51,7 +55,7 @@ func parseRoutes(routesStr string) map[string]string {
 	for _, pair := range pairs {
 		parts := strings.SplitN(strings.TrimSpace(pair), "=", 2)
 		if len(parts) == 2 {
-			sni := strings.TrimSpace(parts[0])
+			sni := strings.ToLower(strings.TrimSpace(parts[0]))
 			sock := strings.TrimSpace(parts[1])
 			routes[sni] = sock
 			log.Printf("Route: %s -> %s", sni, sock)
@@ -65,37 +69,33 @@ func handleConnection(conn *net.TCPConn, router *Router) {
 
 	remoteAddr := conn.RemoteAddr().String()
 
-	// Peek at the TLS ClientHello to extract SNI
-	sni, err := sniparser.PeekSNI(conn)
-	if err != nil {
+	// Peek at the TLS ClientHello to extract SNI. A ClientHello without a
+	// server name is not an error: it goes to the default backend.
+	sni, err := sniparser.PeekSNI(conn, *helloTimeout)
+	if err != nil && !errors.Is(err, sniparser.ErrNoSNI) {
 		log.Printf("[%s] Failed to parse SNI: %v", remoteAddr, err)
 		return
 	}
 
-	log.Printf("[%s] SNI: %s", remoteAddr, sni)
+	log.Printf("[%s] SNI: %q", remoteAddr, sni)
 
 	// Look up the backend socket
 	backendSock := router.GetBackend(sni)
 	if backendSock == "" {
-		log.Printf("[%s] No backend for SNI: %s", remoteAddr, sni)
+		log.Printf("[%s] No backend for SNI: %q", remoteAddr, sni)
 		return
 	}
 
 	log.Printf("[%s] Routing to backend: %s", remoteAddr, backendSock)
 
 	// Connect to the backend's Unix socket
-	unixAddr, err := net.ResolveUnixAddr("unix", backendSock)
-	if err != nil {
-		log.Printf("[%s] Invalid backend socket path: %v", remoteAddr, err)
-		return
-	}
-
-	unixConn, err := net.DialUnix("unix", nil, unixAddr)
+	unixConn, err := fdpass.Dial(backendSock, *handoffTimeout)
 	if err != nil {
 		log.Printf("[%s] Failed to connect to backend: %v", remoteAddr, err)
 		return
 	}
 	defer unixConn.Close()
+	unixConn.SetDeadline(time.Now().Add(*handoffTimeout))
 
 	// Pass the TCP connection fd to the backend
 	if err := fdpass.SendFD(unixConn, conn); err != nil {
@@ -103,11 +103,9 @@ func handleConnection(conn *net.TCPConn, router *Router) {
 		return
 	}
 
+	// The backend owns the connection now. Returning closes our descriptor
+	// only; the socket stays open for as long as the backend holds its own.
 	log.Printf("[%s] Connection handed off to backend", remoteAddr)
-
-	// Wait for the backend to signal completion by closing the unix socket
-	buf := make([]byte, 1)
-	unixConn.Read(buf)
 }
 
 func main() {

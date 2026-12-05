@@ -1,121 +1,170 @@
-// Package fdpass provides utilities for passing file descriptors over Unix sockets.
+// Package fdpass hands accepted TCP connections from one process to another
+// over a Unix socket.
+//
+// The Unix socket is a SOCK_SEQPACKET socket ("unixpacket" in Go): it is
+// connection-oriented, so the receiver can ask the kernel who connected, and
+// it preserves message boundaries, so each handoff is exactly one message
+// carrying exactly one file descriptor.
 package fdpass
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
-	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// Size of control message buffer for passing a single fd.
-// CmsgSpace returns the number of bytes needed for a control message
-// with the specified data length (4 bytes for a single int fd).
+// Network is the Go network name of the handoff socket.
+const Network = "unixpacket"
+
+// ErrPeerNotAllowed is returned when the process on the other end of the Unix
+// socket does not run as an allowed user.
+var ErrPeerNotAllowed = errors.New("peer uid not allowed")
+
+// Space for the control message carrying a single fd (one 4-byte int).
 var cmsgFdSize = unix.CmsgSpace(4)
 
-// SendFD sends a file descriptor over a Unix socket connection.
-// The fd is sent using SCM_RIGHTS ancillary data.
-func SendFD(unixConn *net.UnixConn, conn net.Conn) error {
-	// Get the underlying file descriptor
-	var fd int
-	switch c := conn.(type) {
-	case *net.TCPConn:
-		f, err := c.File()
-		if err != nil {
-			return fmt.Errorf("get file from TCPConn: %w", err)
-		}
-		fd = int(f.Fd())
-		defer f.Close()
-	default:
-		return fmt.Errorf("unsupported connection type: %T", conn)
-	}
-
-	// Get the Unix socket's raw connection for sendmsg
-	rawConn, err := unixConn.SyscallConn()
+// SendFD sends conn's file descriptor over unixConn using SCM_RIGHTS.
+//
+// The receiver gets a new descriptor for the same kernel socket. The caller
+// still holds its own and should close it once SendFD returns: the connection
+// stays open for as long as the receiver holds its descriptor.
+func SendFD(unixConn *net.UnixConn, conn *net.TCPConn) error {
+	rawConn, err := conn.SyscallConn()
 	if err != nil {
 		return fmt.Errorf("get syscall conn: %w", err)
 	}
 
-	// Build the ancillary data with SCM_RIGHTS
-	rights := syscall.UnixRights(fd)
-
-	// Send a single byte as the message (required for ancillary data)
+	// Use the descriptor in place. conn.File() would duplicate it and, through
+	// File.Fd, switch the shared socket to blocking mode.
 	var sendErr error
-	err = rawConn.Write(func(sockFd uintptr) bool {
-		sendErr = syscall.Sendmsg(int(sockFd), []byte{0}, rights, nil, 0)
-		return true
+	err = rawConn.Control(func(fd uintptr) {
+		rights := unix.UnixRights(int(fd))
+		// One byte of payload: ancillary data needs a message to ride on.
+		_, _, sendErr = unixConn.WriteMsgUnix([]byte{0}, rights, nil)
 	})
 	if err != nil {
-		return fmt.Errorf("raw write: %w", err)
+		return fmt.Errorf("raw control: %w", err)
 	}
 	if sendErr != nil {
 		return fmt.Errorf("sendmsg: %w", sendErr)
 	}
-
 	return nil
 }
 
-// ReceiveFD receives a file descriptor from a Unix socket connection.
-// Returns a net.Conn wrapping the received fd.
-func ReceiveFD(unixConn *net.UnixConn) (net.Conn, error) {
-	rawConn, err := unixConn.SyscallConn()
-	if err != nil {
-		return nil, fmt.Errorf("get syscall conn: %w", err)
-	}
-
-	// Buffer for the single byte message
+// ReceiveFD receives one TCP connection from unixConn.
+func ReceiveFD(unixConn *net.UnixConn) (*net.TCPConn, error) {
 	buf := make([]byte, 1)
-	// Buffer for ancillary data (SCM_RIGHTS)
 	oob := make([]byte, cmsgFdSize)
 
-	var n, oobn int
-	var recvErr error
-
-	err = rawConn.Read(func(sockFd uintptr) bool {
-		n, oobn, _, _, recvErr = syscall.Recvmsg(int(sockFd), buf, oob, 0)
-		return true
-	})
+	// ReadMsgUnix waits for the message to arrive, and on Linux marks the
+	// received descriptor close-on-exec.
+	n, oobn, flags, _, err := unixConn.ReadMsgUnix(buf, oob)
 	if err != nil {
-		return nil, fmt.Errorf("raw read: %w", err)
-	}
-	if recvErr != nil {
-		return nil, fmt.Errorf("recvmsg: %w", recvErr)
-	}
-	if n == 0 {
-		return nil, fmt.Errorf("connection closed")
+		return nil, fmt.Errorf("recvmsg: %w", err)
 	}
 
-	// Parse the ancillary data to extract the fd
-	msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
+	// Take ownership of every descriptor in the message before any other
+	// check, so that none leaks on an error path.
+	var fds []int
+	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil {
 		return nil, fmt.Errorf("parse control message: %w", err)
 	}
-	if len(msgs) == 0 {
-		return nil, fmt.Errorf("no control message received")
+	for i := range msgs {
+		got, err := unix.ParseUnixRights(&msgs[i])
+		if err != nil {
+			continue
+		}
+		fds = append(fds, got...)
+	}
+	closeAll := func() {
+		for _, fd := range fds {
+			unix.Close(fd)
+		}
 	}
 
-	fds, err := syscall.ParseUnixRights(&msgs[0])
-	if err != nil {
-		return nil, fmt.Errorf("parse unix rights: %w", err)
+	if n == 0 {
+		closeAll()
+		return nil, errors.New("connection closed before handoff")
 	}
-	if len(fds) == 0 {
-		return nil, fmt.Errorf("no file descriptor received")
+	if flags&unix.MSG_CTRUNC != 0 {
+		closeAll()
+		return nil, errors.New("control message truncated")
 	}
-
-	// Convert fd to net.Conn
-	fd := fds[0]
-	file := os.NewFile(uintptr(fd), "received-conn")
-	if file == nil {
-		return nil, fmt.Errorf("failed to create file from fd")
+	if len(fds) != 1 {
+		closeAll()
+		return nil, fmt.Errorf("expected 1 file descriptor, got %d", len(fds))
 	}
 
+	file := os.NewFile(uintptr(fds[0]), "received-conn")
 	conn, err := net.FileConn(file)
 	file.Close() // FileConn dups the fd, so we can close the original
 	if err != nil {
 		return nil, fmt.Errorf("create conn from file: %w", err)
 	}
 
-	return conn, nil
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		conn.Close()
+		return nil, fmt.Errorf("received fd is not a TCP connection: %T", conn)
+	}
+	return tcpConn, nil
+}
+
+// PeerUID returns the user ID of the process on the other end of unixConn.
+//
+// The kernel records the credentials (SO_PEERCRED) when the peer calls
+// connect or listen, so they cannot be forged by the peer.
+func PeerUID(unixConn *net.UnixConn) (uint32, error) {
+	rawConn, err := unixConn.SyscallConn()
+	if err != nil {
+		return 0, fmt.Errorf("get syscall conn: %w", err)
+	}
+
+	var ucred *unix.Ucred
+	var credErr error
+	err = rawConn.Control(func(fd uintptr) {
+		ucred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("raw control: %w", err)
+	}
+	if credErr != nil {
+		return 0, fmt.Errorf("getsockopt SO_PEERCRED: %w", credErr)
+	}
+	return ucred.Uid, nil
+}
+
+// CheckPeerUID returns ErrPeerNotAllowed unless the process on the other end
+// of unixConn runs as one of the allowed user IDs.
+func CheckPeerUID(unixConn *net.UnixConn, allowed ...uint32) error {
+	uid, err := PeerUID(unixConn)
+	if err != nil {
+		return err
+	}
+	for _, a := range allowed {
+		if uid == a {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %d", ErrPeerNotAllowed, uid)
+}
+
+// Dial connects to the handoff socket at path.
+func Dial(path string, timeout time.Duration) (*net.UnixConn, error) {
+	d := net.Dialer{Timeout: timeout}
+	c, err := d.Dial(Network, path)
+	if err != nil {
+		return nil, err
+	}
+	return c.(*net.UnixConn), nil
+}
+
+// Listen creates the handoff socket at path.
+func Listen(path string) (*net.UnixListener, error) {
+	return net.ListenUnix(Network, &net.UnixAddr{Name: path, Net: Network})
 }
